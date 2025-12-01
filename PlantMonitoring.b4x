@@ -1,0 +1,1027 @@
+' 🌱 PLANT MONITORING MODULE (Merged with PLdash functions)
+Sub Class_Globals
+	Private Root As B4XView
+	Private xui As XUI
+
+	' 🌿 Plant info
+	Private imgPlant As B4XView
+	Private lblName As B4XView
+	Private lblVariety As B4XView
+	Private btnBack As ImageView
+
+	' 🌡 Sensor readings
+	Private pdlblPh As Label
+	Private pdlblHumid As Label
+	Private pdlblTemp As Label
+	Private lblMoist As Label
+
+	' 🔁 Scroll controls
+	Private PanelScroll As Panel
+	Private ScrollView1 As ScrollView
+
+	' 🧭 Navigation pages
+	Public Hp As home
+	Public DB As dashboard
+
+	' 🌐 Networking
+	Private client As Socket
+	Private inStream As TextReader
+	Private outStream As TextWriter
+	Private serverIP As String = "10.227.178.111"
+	Private serverPort As Int = 80
+
+	' ⚙️ Timer and control flags
+	Private scanActive As Boolean = False
+	Private tmr As Timer
+	Private isConnecting As Boolean = False
+
+	Private lblDays As Label
+	Public SelectedPlantID As Int
+
+	' --- Plant timer ---
+	Private plantTimer As Timer
+
+	' 🪴 Soil moisture low alert control (from PLdash)
+	Private lastMoistureStatus As Boolean = True ' true = safe, false = alerted
+	Private lastPHStatus As String
+	Private SoilMoistNotif As Label
+	Private SoilPH As Label
+	Private SoilHumid As Label
+	Private SoilTem As Label
+	Private SoilMoist As Label
+	Private SoilPhValue As Label
+	Private Humid As Label
+	Private Tempt As Label
+	Private LabelStatus As Label
+
+	'********************************************************************
+	'* REGISTER AT https://openweathermap.org/ TO GET YOUR FREE API KEY *
+	'********************************************************************
+	Private Weather_APIKey As String = "384ae704bfdbc87a3a8318794cca6b7c"
+
+	Private Degrees, Speed As Double
+	Private Temperature As Float
+	Private ToastMsg As BCToast
+	Private Sunrise, Sunset, WeatherIcon, WeatherCondition, Area As String
+
+	Private B4XImgWeather As B4XImageView
+	Private LblTemperature, LblCity, LblSunrise, LblSunset, LblWindspeed As B4XView
+
+	Private PanCompass As B4XView
+	Public B4XImgCompass, B4XImgArrow, B4XImgUp, B4XImgDown As B4XImageView
+	Public APBLoading As AnotherProgressBar
+
+	' Added for automatic updates
+	Private WeatherTimer As Timer
+#If B4A
+	Private Notify As Notification
+#End If
+
+	' =============================================
+	' PLANT DASHBOARD MODULE
+	' =============================================
+	' Status and day labels
+	Private lblFert As Label
+
+	' Store planting time and water/fertilizer state
+	Private PlantStart As Long
+	Private LastWatered As Long
+	Private LastFertilized As Long
+
+	' Realtime update timer
+	Private dayTimer As Timer
+
+	Private WaterTimer As Timer
+
+	Private PLantDaysStatus As Label
+
+	Private lastNotificationTime As Long = 0
+
+End Sub
+
+' -------------------------
+' Images loader (safe)
+' -------------------------
+Sub SetImages
+	Try
+		B4XImgCompass.Bitmap = xui.LoadBitmap(File.DirAssets, "compass.png")
+		B4XImgArrow.Bitmap = xui.LoadBitmap(File.DirAssets, "direction.png")
+		B4XImgUp.Bitmap = xui.LoadBitmap(File.DirAssets, "up.png")
+		B4XImgDown.Bitmap = xui.LoadBitmap(File.DirAssets, "down.png")
+	Catch
+		Log("SetImages error: " & LastException)
+	End Try
+End Sub
+
+' 🔹 Initialize class
+Public Sub Initialize As Object
+	' Register page here so it exists for other modules / services that call it early.
+	Try
+		If B4XPages.GetPage("PlantMonitoring") = Null Then
+			B4XPages.AddPage("PlantMonitoring", Me)
+		End If
+	Catch
+		' Adding twice will throw - it's safe to ignore if already registered
+		Log("Initialize: AddPage error (maybe already added): " & LastException)
+	End Try
+	Return Me
+End Sub
+
+' 🔹 Page creation
+Private Sub B4XPage_Created (Root1 As B4XView)
+	Root = Root1
+	Root.LoadLayout("plantdash")
+
+	If B4XPages.GetPage("home") = Null Then
+		Hp.Initialize
+		B4XPages.AddPage("home", Hp)
+	End If
+
+	client.Initialize("client")
+	EnsureClientConnected
+
+	tmr.Initialize("tmr", 300000)    ' 300,000 ms = 5 minutes
+	SetupScroll
+
+	' init UI placeholders (guard against Null)
+	Try
+		If pdlblPh.IsInitialized Then pdlblPh.Text = "PH: --"
+		If pdlblHumid.IsInitialized Then pdlblHumid.Text = "Humidity: --"
+		If pdlblTemp.IsInitialized Then pdlblTemp.Text = "Temperature: --"
+		If lblMoist.IsInitialized Then lblMoist.Text = "Soil Moisture: --"
+		If LabelStatus.IsInitialized Then LabelStatus.Text = "🌱 Sweet corn planted!"
+	Catch
+		Log("UI init error: " & LastException)
+	End Try
+
+	plantTimer.Initialize("plantTimer", 1000)
+	plantTimer.Enabled = True
+
+
+
+	B4XPages.SetTitle(Me, "Plant Dashboard")
+
+	ToastMsg.Initialize(Root)
+	ToastMsg.pnl.Color = xui.Color_White
+
+	SetImages
+
+	'==================================
+	' Start automatic weather updates
+	'==================================
+	WeatherTimer.Initialize("WeatherTimer", 60 * 60 * 1000) '1 hour
+	WeatherTimer.Enabled = True
+
+#If B4A
+	Notify.Initialize
+	Notify.Icon = "icon"
+	Notify.Sound = True
+#End If
+
+	' Try to connect to ESP (non-blocking)
+	EnsureClientConnected
+
+	' Run first weather attempt after a short delay so other pages can initialize
+	CallSubDelayed(Me, "AutoStartWeather")
+
+	' Load saved data
+	LoadPlantData
+
+	If PlantStart = 0 Then PlantStart = DateTime.Now
+	If LastWatered = 0 Then LastWatered = DateTime.Now
+	If LastFertilized = 0 Then LastFertilized = DateTime.Now
+
+	' 🔵 WATER STATUS LABEL
+	LabelStatus.Color = Colors.Blue
+	LabelStatus.TextColor = Colors.White
+	LabelStatus.Text = "Checking plant status..."
+	LabelStatus.Gravity = Gravity.CENTER
+	LabelStatus.Tag = "clickable"
+	LabelStatus.Enabled = True
+
+	' 🟢 FERTILIZER STATUS LABEL
+	lblFert.Color = Colors.RGB(0,150,0)
+	lblFert.TextColor = Colors.White
+	lblFert.Gravity = Gravity.CENTER
+	lblFert.Text = "Fertilizer status..."
+	lblFert.Enabled = True
+
+	' Day timer (updates every minute)
+	dayTimer.Initialize("dayTimer", 60000)
+	dayTimer.Enabled = True
+
+	' Initial update
+	UpdatePlantStatus(30, 45, 32)
+
+	' 24-hour watering timer (checks every 10 minutes)
+	WaterTimer.Initialize("WaterTimer", 600000) ' 600,000 ms = 10 minutes
+	WaterTimer.Enabled = True
+
+End Sub
+
+Private Sub WaterTimer_Tick
+	Dim hoursSinceWater As Int = (DateTime.Now - LastWatered) / DateTime.TicksPerHour
+
+	If hoursSinceWater >= 24 Then
+		' Trigger water need
+		LabelStatus.Text = "Needs Water 💧" & CRLF & "(Tap to confirm watering)"
+
+		' Send notification only once
+		ShowNotification("Water Reminder 💧", "It has been 24 hours. Please water your plant.")
+
+		' Disable timer until next watering
+		WaterTimer.Enabled = False
+	End If
+End Sub
+
+' ---------------------------------------------
+' UPDATE PLANT STATUS
+' ---------------------------------------------
+Private Sub UpdatePlantStatus(Moisture As Int, Humidity As Int, Temp As Int)
+	Dim needsWater As Boolean = False
+	Dim needsFertilizer As Boolean = False
+
+	Dim daysPassed As Int = Max(1, (DateTime.Now - PlantStart) / DateTime.TicksPerDay)
+	lblDays.Text = "Day " & daysPassed
+
+	' 🌱 Vegetative (5–10 days)
+	If daysPassed >= 5 And daysPassed <= 10 Then
+		PLantDaysStatus.Text = "Vegetative Growth"
+	End If
+
+	' 🌸 Flowering (31–39 days)
+	If daysPassed >= 31 And daysPassed <= 39 Then
+		PLantDaysStatus.Text = "Mongo is now Flowering"
+	End If
+
+	' 🎉 1 Month Old (Day 30)
+	If daysPassed = 30 Then
+		PLantDaysStatus.Text = "Your plant is already one month now"
+	End If
+
+	' 🌿 Pod Formation (40–50 days)
+	If daysPassed >= 40 And daysPassed <= 50 Then
+		PLantDaysStatus.Text = "Pod formation"
+	End If
+
+	' 🌾 Harvest Time (60–90 days)
+	If daysPassed >= 60 And daysPassed <= 90 Then
+		PLantDaysStatus.Text = "Harvest time"
+	End If
+
+
+
+
+	' -----------------------------------------
+	' WATER NEED: every 7–15 days OR moisture low
+	Dim daysSinceWater As Int = (DateTime.Now - LastWatered) / DateTime.TicksPerDay
+	If daysSinceWater >= 7 Or Moisture < 40 Then needsWater = True
+
+	' -----------------------------------------
+	' FERTILIZER NEED: every 14–28 days
+	Dim daysSinceFert As Int = (DateTime.Now - LastFertilized) / DateTime.TicksPerDay
+	Dim fertMsg As String
+	If daysSinceFert < 14 Then
+		fertMsg = "Too early for fertilizer 🌱"
+	Else If daysSinceFert < 28 Then
+		fertMsg = "Apply fertilizer 🌱 (Tap to confirm)"
+		needsFertilizer = True
+	Else
+		fertMsg = "Fertilizer overdue ⚠️ (Tap to confirm)"
+		needsFertilizer = True
+	End If
+
+	' --- UPDATE UI AND SEND NOTIFICATIONS ---
+    If needsWater Then
+        LabelStatus.Text = "Needs Water 💧" & CRLF & "(Tap to confirm watering)"
+        ShowNotification("Plant Needs Water 💧", "Your plant requires watering now.")
+    Else
+        LabelStatus.Text = "Water OK ✔️"
+    End If
+
+    lblFert.Text = fertMsg
+    If needsFertilizer Then
+        ShowNotification("Fertilizer Needed 🌱", "Your plant needs fertilizer.")
+    End If
+
+End Sub
+
+' ---------------------------------------------
+' WATER CONFIRMATION
+' ---------------------------------------------
+Private Sub LabelStatus_Click
+	If LabelStatus.Text.Contains("Needs Water") = False Then
+		ToastMessageShow("No watering needed right now.", False)
+		Return
+	End If
+
+	Dim sf As Object = xui.Msgbox2Async("Did you water the plant?", "Confirm Watering", "Yes", "Cancel", "", Null)
+	Wait For (sf) Msgbox_Result (Result As Int)
+	If Result = xui.DialogResponse_Positive Then
+		LastWatered = DateTime.Now
+		SavePlantData
+        UpdatePlantStatus(60, 45, 32)
+        ToastMessageShow("✅ Watering confirmed.", False)
+        WaterTimer.Enabled = True
+    Else
+        ToastMessageShow("❌ Watering cancelled.", False)
+    End If
+End Sub
+
+' ---------------------------------------------
+' FERTILIZER CONFIRMATION
+' ---------------------------------------------
+Private Sub lblFert_Click
+	If lblFert.Text.Contains("Apply") = False And lblFert.Text.Contains("overdue") = False Then
+		ToastMessageShow("No fertilizer needed right now.", False)
+		Return
+	End If
+
+	Dim sf As Object = xui.Msgbox2Async("Did you apply fertilizer?", "Confirm Fertilizer", "Yes", "Cancel", "", Null)
+	Wait For (sf) Msgbox_Result (Result As Int)
+	If Result = xui.DialogResponse_Positive Then
+		LastFertilized = DateTime.Now
+		SavePlantData
+		lblFert.Text = "Fertilizer applied 🌱"
+		UpdatePlantStatus(30, 45, 32)
+		ToastMessageShow("✅ Fertilizer confirmed.", False)
+	Else
+		ToastMessageShow("❌ Action cancelled.", False)
+	End If
+End Sub
+
+' ---------------------------------------------
+' DAY TIMER TICK
+' ---------------------------------------------
+Private Sub dayTimer_Tick
+	UpdatePlantStatus(30, 45, 32)
+End Sub
+
+' ---------------------------------------------
+' SAVE / LOAD PLANT DATA
+' ---------------------------------------------
+Private Sub SavePlantData
+	Dim m As Map
+	m.Initialize
+	m.Put("PlantStart", PlantStart)
+	m.Put("LastWatered", LastWatered)
+	m.Put("LastFertilized", LastFertilized)
+	File.WriteMap(File.DirInternal, "plantdata.dat", m)
+End Sub
+
+Private Sub LoadPlantData
+	If File.Exists(File.DirInternal, "plantdata.dat") Then
+		Dim m As Map = File.ReadMap(File.DirInternal, "plantdata.dat")
+		PlantStart = m.GetDefault("PlantStart", 0)
+		LastWatered = m.GetDefault("LastWatered", 0)
+		LastFertilized = m.GetDefault("LastFertilized", 0)
+	Else
+		PlantStart = 0
+		LastWatered = 0
+		LastFertilized = 0
+	End If
+End Sub
+
+' ---------------------------------------------
+' RESET DAY, WATER, FERTILIZER
+' ---------------------------------------------
+Public Sub ResetDayTimer
+	' ------------------------------
+	' Reset day counter
+	' ------------------------------
+	PlantStart = DateTime.Now
+
+	' ------------------------------
+	' Randomize watering 7–15 days ago
+	' ------------------------------
+	Dim waterDays As Int
+	waterDays = Rnd(7,16) ' random number of days
+	LastWatered = DateTime.Now - (waterDays * DateTime.TicksPerDay)
+
+	' ------------------------------
+	' Randomize fertilizer 14–28 days ago
+	' ------------------------------
+	Dim fertDays As Int
+	fertDays = Rnd(14,29) ' random number of days
+	LastFertilized = DateTime.Now - (fertDays * DateTime.TicksPerDay)
+
+	' ------------------------------
+	' Save changes
+	' ------------------------------
+	SavePlantData
+
+	' ------------------------------
+	' Refresh UI
+	' ------------------------------
+	UpdatePlantStatus(30, 45, 32)
+
+	' ------------------------------
+	' Toast confirmation
+	' ------------------------------
+	ToastMessageShow("✅ New plant added! Day and schedules have been reset.", False)
+End Sub
+
+' ✅ Scroll
+Private Sub SetupScroll
+	If PanelScroll.IsInitialized Then PanelScroll.RemoveView
+	ScrollView1.Panel.AddView(PanelScroll, 0, 0, ScrollView1.Width, PanelScroll.Height)
+	ScrollView1.Panel.Height = PanelScroll.Height
+End Sub
+
+' ✅ Plant loader
+Public Sub LoadPlant(plant As Map)
+	If lblName.IsInitialized = False Or lblVariety.IsInitialized = False Or imgPlant.IsInitialized = False Then
+		Log("⚠️ PlantMonitoring UI not ready.")
+		Return
+	End If
+
+	lblName.Text = plant.GetDefault("Name", "Unknown Plant")
+	lblVariety.Text = "Variety: " & plant.GetDefault("Variety", "N/A")
+
+	Dim imageName As String = plant.GetDefault("images", "")
+	Dim imageUrl As String
+	If imageName.ToLowerCase.StartsWith("http") Then
+		imageUrl = imageName
+	Else
+		imageUrl = "http://" & Globals.ServerIP & "/SoilMate_php_connection/Plants picture/" & imageName
+	End If
+
+	Dim job As HttpJob
+	job.Initialize("plantImage", Me)
+	job.Download(imageUrl)
+	Wait For (job) JobDone(j As HttpJob)
+	If j.Success Then
+		Dim bmp As Bitmap = j.GetBitmap
+		imgPlant.SetBitmap(bmp)
+	Else
+		Log("Error loading plant image: " & j.ErrorMessage)
+		imgPlant.SetBitmap(LoadBitmapResize(File.DirAssets, "no_image.png", imgPlant.Width, imgPlant.Height, True))
+	End If
+	j.Release
+End Sub
+
+Sub client_Connected (Successful As Boolean)
+    isConnecting = False
+    If Successful Then
+        inStream.Initialize(client.InputStream)
+        outStream.Initialize(client.OutputStream)
+        Log("Socket connected OK")
+        ToastMessageShow("Connected to ESP", False)
+        StartScanning
+    Else
+        Log("Socket connect failed")
+        ToastMessageShow("Failed to connect. Check IP and Wi-Fi or connect Arduino device", True)
+        ' Schedule reconnect
+        CallSubDelayed(Me, "EnsureClientConnected")
+    End If
+End Sub
+
+Sub client_Disconnected
+	Log("Socket disconnected")
+	ToastMessageShow("Disconnected from ESP", True)
+	' Clean up streams
+	If inStream.IsInitialized Then inStream.Close
+	If outStream.IsInitialized Then outStream.Close
+	' Try reconnect after 3s
+	CallSubDelayed(Me, "EnsureClientConnected")
+End Sub
+
+Private Sub EnsureClientConnected
+    If client.Connected Or isConnecting Then Return
+
+    isConnecting = True
+    Log("Attempting to connect to ESP...")
+    client.Connect(serverIP, serverPort, 5000)
+End Sub
+
+' 🔹 Timer read
+Private Sub tmr_Tick
+    If scanActive = False Or client.Connected = False Or inStream.IsInitialized = False Then Return
+
+    Try
+        If inStream.Ready Then
+			Dim s As String = inStream.ReadLine
+			If s = Null Or s.Length = 0 Then Return
+			Log("Received raw: " & s)
+			ProcessData(s)
+		End If
+	Catch
+		Log("ReadLine error: " & LastException)
+		' Try to reconnect
+		CallSubDelayed(Me, "EnsureClientConnected")
+	End Try
+End Sub
+
+Private Sub ProcessData(s As String)
+    If s = Null Then Return
+    s = s.Trim
+    If s.Length = 0 Then Return
+
+    ' Normalize separators and split the string
+    s = s.Replace(",", ";")
+    Dim parts() As String = Regex.Split(";", s)
+    Dim mValue As Double = -1
+
+    For Each part As String In parts
+        part = part.Trim
+        If part.Length = 0 Then Continue
+
+        Dim pLower As String = part.ToLowercase
+
+        Try
+            ' --- pH PARSING ---
+            If pLower.Contains("ph:") Or pLower.StartsWith("ph") Then
+                Dim val As String = Regex.Replace("[^0-9.\-]", part, "")
+                If val.Length > 0 Then
+                    Dim phValue As Double = SafeParseDouble(val, -1)
+                    If phValue >= 0 Then
+                        handlePH(phValue)
+                    End If
+                End If
+
+            ' --- HUMIDITY PARSING ---
+            Else If pLower.Contains("hum:") Or pLower.StartsWith("hum") Then
+                Dim val As String = Regex.Replace("[^0-9.\-]", part, "")
+                If val.Length > 0 Then
+                    Dim humidityValue As Double = SafeParseDouble(val, -1)
+                    If humidityValue >= 0 Then
+                        handleHumidity(humidityValue)
+                    End If
+                End If
+
+            ' --- TEMPERATURE PARSING ---
+            Else If pLower.Contains("temp:") Or pLower.StartsWith("temp") Then
+                Dim val As String = Regex.Replace("[^0-9.\-]", part, "")
+                If val.Length > 0 Then
+                    Dim tValue As Double = SafeParseDouble(val, -1)
+                    If tValue >= -50 Then
+                        handleTemperature(tValue)
+                    End If
+                End If
+
+            ' --- MOISTURE PARSING ---
+            Else If pLower.Contains("moist:") Or pLower.StartsWith("moist") Then
+                Dim val As String = Regex.Replace("[^0-9.\-]", part, "")
+                If val.Length > 0 Then
+                    Dim moistPercent As Double = SafeParseDouble(val, -1)
+                    If moistPercent >= 0 Then
+                        mValue = moistPercent
+                        handleMoisture(moistPercent)
+                    End If
+                End If
+            End If
+        Catch
+            Log("ProcessData part parse error: " & LastException)
+        End Try
+    Next
+
+    ' --- POST-PROCESSING ALERTS ---
+    If mValue >= 0 Then
+        If mValue < 30 And lastMoistureStatus = True Then
+            lastMoistureStatus = False
+            ShowNotification("💧 Low Soil Moisture", $"Soil is only ${mValue}% — your plant needs water badly!"$)
+            InsertLog("💧 Low Soil Moisture - " & $"Moisture at ${mValue}%"$)
+        Else If mValue >= 30 And lastMoistureStatus = False Then
+            lastMoistureStatus = True
+            ShowNotification("✅ Soil Moisture Restored", $"Moisture is back to normal at ${mValue}%."$)
+            InsertLog("✅ Soil Moisture Restored - " & $"Moisture at ${mValue}%"$)
+        End If
+    End If
+End Sub
+
+' ===================================================================
+' SENSOR DATA HANDLERS
+' ===================================================================
+Private Sub handlePH(phValue As Double)
+    ' --- NOTIFICATION LOGIC ---
+    If phValue < 6.0 And lastPHStatus <> "acidic" Then
+        lastPHStatus = "acidic"
+        ShowNotification("🍋 Acidic Soil Alert", $"Soil pH is low at ${phValue}. Consider adding lime."$)
+        InsertLog("🍋 Acidic Soil Alert - pH: " & phValue)
+    Else If phValue > 7.5 And lastPHStatus <> "alkaline" Then
+        lastPHStatus = "alkaline"
+        ShowNotification("⚠️ Alkaline Soil Detected", $"Soil pH is high at ${phValue}. Add compost or sulfur."$)
+        InsertLog("⚠️ Alkaline Soil Detected - pH: " & phValue)
+    End If
+
+    ' --- UI UPDATE LOGIC ---
+    Dim phStatus As String, soilStatus As String, phNotif As String
+    If phValue < 7.0 Then
+        phStatus = " (Acidic)"
+        soilStatus = "Plant soil is Acidic 🍋🌱"
+        phNotif = "• Acidic soil can reduce nutrient availability (phosphorus, calcium)." & CRLF & "• Consider applying lime to raise pH gradually."
+    Else If phValue = 7.0 Then
+        phStatus = " (Neutral)"
+        soilStatus = "Plant soil is Neutral 🌿✅"
+        phNotif = "• Neutral soil is ideal for sweet corn, ensuring balanced nutrient uptake."
+    Else
+        phStatus = " (Alkaline)"
+        soilStatus = "Plant soil is Alkaline 🪨⚠️"
+        phNotif = "• Alkaline soil can limit micronutrient availability (iron, zinc)." & CRLF & "• Apply sulfur or acidic compost to lower pH."
+    End If
+
+    If pdlblPh.IsInitialized Then pdlblPh.Text = "PH: " & phValue & phStatus
+    If SoilPhValue.IsInitialized Then SoilPhValue.Text = soilStatus
+    If SoilPH.IsInitialized Then SoilPH.Text = phNotif
+End Sub
+
+Private Sub handleHumidity(humidityValue As Double)
+    Dim humidityStatus As String, humidStat As String, humidityComment As String
+    If humidityValue < 50 Then
+        humidStat = "Too Dry"
+        humidityStatus = "Too Dry 🌵"
+        humidityComment = "• Low humidity can cause poor pollination and slow leaf growth." & CRLF & "• Increase moisture by watering or misting."
+    Else If humidityValue >= 50 And humidityValue <= 80 Then
+        humidStat = "Optimal Range"
+        humidityStatus = "Optimal Range 🌽✅"
+        humidityComment = "• Ideal humidity for sweet corn growth and pollination."
+    Else
+        humidStat = "Too Humid"
+        humidityStatus = "Too Humid 💦"
+        humidityComment = "• Excessive humidity can trigger fungal or bacterial diseases." & CRLF & "• Improve airflow and reduce watering."
+    End If
+
+    If pdlblHumid.IsInitialized Then pdlblHumid.Text = "Humidity: " & humidityValue & "% (" & humidStat & ")"
+    If Humid.IsInitialized Then Humid.Text = humidityStatus
+    If SoilHumid.IsInitialized Then SoilHumid.Text = humidityComment
+End Sub
+
+Private Sub handleTemperature(tValue As Double)
+    Dim tempStatus As String, tepmt As String, tempComments As String
+    tValue = Round(tValue * 10) / 10
+    If tValue < 15 Then
+        tepmt = "Too Cold"
+        tempStatus = "Too Cold – Growth severely affected ❄️"
+        tempComments = "• Low temperature slows germination and nutrient uptake."
+    Else If tValue >= 15 And tValue < 24 Then
+        tepmt = "Cool Range"
+        tempStatus = "Cool Range – Moderate growth 🌤"
+        tempComments = "• Corn may grow slower but can still develop normally."
+    Else If tValue >= 24 And tValue <= 30 Then
+        tepmt = "Optimal Range"
+        tempStatus = "Optimal Range – Best growth condition 🌽✅"
+        tempComments = "• Excellent temperature for photosynthesis and cob formation."
+    Else If tValue > 30 And tValue <= 35 Then
+        tepmt = "Too Warm"
+        tempStatus = "Too Warm – Monitor closely ☀️"
+        tempComments = "• High temperature speeds evaporation; increase watering."
+    Else
+        tepmt = "Heat Stress"
+        tempStatus = "Heat Stress – Harmful to Sweet Corn 🔥"
+        tempComments = "• Extreme heat may cause pollen sterility and silk burn."
+    End If
+
+    If pdlblTemp.IsInitialized Then pdlblTemp.Text = "Temperature: " & tValue & "°C (" & tepmt & ")"
+    If Tempt.IsInitialized Then Tempt.Text = tempStatus
+    If SoilTem.IsInitialized Then SoilTem.Text = tempComments
+End Sub
+
+Private Sub handleMoisture(mValue As Double)
+    Dim moistStatus As String, moistComments As String, moistStat As String
+    If mValue < 30 Then
+        moistStat = "Too dry"
+        moistStatus = "Too dry – your plant needs water badly 💧"
+        moistComments = "• Soil is extremely dry; water immediately to restore root function."
+    Else If mValue < 50 Then
+        moistStat = "Soil is dry"
+        moistStatus = "Too dry – water immediately 🚨"
+        moistComments = "• Soil moisture is below the ideal range; apply consistent watering."
+    Else If mValue >= 50 And mValue < 65 Then
+        moistStat = "Slightly dry"
+        moistStatus = "Slightly dry – monitor closely 🌤"
+        moistComments = "• Moisture level is dropping; prepare to irrigate soon."
+    Else If mValue >= 65 And mValue <= 80 Then
+        moistStat = "Optimal moisture"
+        moistStatus = "Optimal moisture for Sweet Corn 🌽"
+        moistComments = "• Ideal range for vigorous growth and high yield."
+    Else
+        moistStat = "Too wet"
+        moistStatus = "Too wet – reduce watering ⚠️"
+        moistComments = "• Soil is waterlogged, risking root rot; improve drainage."
+    End If
+
+    If lblMoist.IsInitialized Then lblMoist.Text = "Soil Moisture: " & mValue & "% " & CRLF & CRLF & moistStat
+    If SoilMoist.IsInitialized Then SoilMoist.Text = moistStatus
+    If SoilMoistNotif.IsInitialized Then SoilMoistNotif.Text = moistComments
+End Sub
+
+
+
+Private Sub InsertLog(msg As String)
+	Try
+		Dim j As HttpJob
+		j.Initialize("InsertLog", Me)
+		j.PostMultipart("http://" & Globals.ServerIP & "/SoilMate_php_connection/Save_Logs.php", _
+                       CreateMap("user_id": Globals.CurrentUser, "message": msg), Null)
+	Catch
+		Log("InsertLog error: " & LastException)
+	End Try
+End Sub
+
+' 🔹 In-app notification (from PLdash)
+Private Sub ShowInAppNotification(Params() As Object)
+	Dim title As String = Params(0)
+	Dim message As String = Params(1)
+	ToastMessageShow(title & ": " & message, True)
+End Sub
+
+' 🔹 Send NO MORE THAN ONE notification per hour (3600000 ms)
+Private Sub ShowNotification(Title As String, Message As String)
+	Try
+		' Capture now once (clear & explicit)
+		Dim nowTime As Long
+		nowTime = DateTime.Now
+
+		' Prevent spam: allow only 1 notification per 1 hour (3600000 ms)
+		If (nowTime - lastNotificationTime) < 3600000 Then
+			Log("⏳ Notification blocked to prevent spamming")
+			Return
+		End If
+
+		' Build and send the notification
+		Dim notif As Notification
+		notif.Initialize
+		notif.Icon = "icon"
+		notif.Sound = True
+		notif.Light = True
+		notif.Vibrate = True
+
+		' Use the standard SetInfo (title, message, target activity)
+		' Note: avoid calling SetInfo twice on the same object (causes runtime errors)
+		notif.SetInfo(Title, Message, Main)
+		notif.Notify(Rnd(1000, 999999))
+		Log($"Notification sent: ${Title}"$)
+
+		' Update lastNotificationTime only after a successful send
+		lastNotificationTime = nowTime
+
+	Catch
+		Log("Notification error: " & LastException)
+	End Try
+End Sub
+
+
+
+' 🔹 Start scan
+Private Sub StartScanning
+    scanActive = True
+    tmr.Enabled = True
+    If client.Connected And outStream.IsInitialized Then
+        outStream.WriteLine("STARTSCAN")
+        outStream.Flush
+    End If
+End Sub
+
+' 🔹 Manual scan button
+Private Sub mstsens_Click
+	StartScanning
+	xui.MsgboxAsync("Manual soil scanning started...", "SoilMate")
+End Sub
+
+' 🔹 Back button
+Private Sub backbtn_Click
+	B4XPages.ShowPage("home")
+	'scanActive = False
+	'tmr.Enabled = False
+	'If outStream.IsInitialized Then
+	'outStream.WriteLine("STOPSCAN")
+	'outStream.Flush
+	'End If
+	'pdlblPh.Text = "PH: --"
+	'pdlblHumid.Text = "Humidity: --"
+	'pdlblTemp.Text = "Temperature: --"
+	'lblMoist.Text = "Soil Moisture: --"
+End Sub
+
+' 🔹 Home button
+Private Sub Home_Click
+	B4XPages.ShowPage("home")
+End Sub
+
+Private Sub BtnOpenFile_Click
+	' Try to show the weather page if registered
+	If B4XPages.GetPage("MainWeatherPage") <> Null Then
+		B4XPages.ShowPage("MainWeatherPage")
+	Else
+		Log("BtnOpenFile_Click: MainWeatherPage not registered.")
+	End If
+End Sub
+
+Private Sub BtnManualUpdate_Click
+	If B4XImgArrow <> Null Then B4XImgArrow.mBase.SetRotationAnimated(500, 0)
+#If B4A
+	Main.Location.StartGps
+#Else If B4i
+    Main.Location.LocationManager.Start(0)
+#Else If B4J
+    Main.Location.FetchJSON("https://api.myip.com", True)
+#End If
+End Sub
+
+' 🔹 Weather button
+Private Sub btnweds_Click
+	B4XPages.ShowPage("MainWeatherPage")
+End Sub
+
+
+
+
+'========================================
+' LOCATION / WEATHER START
+'========================================
+Sub AutoStartWeather
+	' If location is available -> FetchWeather
+	' Otherwise request GPS / location and fetch when available.
+	Try
+#If B4A
+		If Main.Location.LastLocation = Null Then
+			Log("AutoStartWeather: LastLocation is null -> starting GPS")
+			Main.Location.StartGps
+			Return
+		End If
+#Else If B4i
+		' B4i code path: start location manager
+		Main.Location.LocationManager.Start(0)
+		Return
+#Else If B4J
+		' For desktop: fetch IP-based location as fallback
+		Main.Location.FetchJSON("https://api.myip.com", True)
+		Return
+#End If
+	Catch
+		Log("AutoStartWeather error: " & LastException)
+	End Try
+
+	' If we reach here and location exists, call FetchWeather
+	CallSubDelayed(Me, "FetchWeather")
+End Sub
+
+Private Sub WeatherTimer_Tick
+	' Animate arrow reset; then try to obtain location again and fetch
+	If B4XImgArrow <> Null Then
+		Try
+			B4XImgArrow.mBase.SetRotationAnimated(500, 0)
+		Catch
+		End Try
+	End If
+
+#If B4A
+	Main.Location.StartGps
+#Else If B4i
+	Main.Location.LocationManager.Start(0)
+#Else If B4J
+	Main.Location.FetchJSON("https://api.myip.com", True)
+#End If
+End Sub
+
+Sub FetchWeather
+	' Check location availability before requesting
+	Try
+#If B4A
+		If Main.Location.LastLocation = Null Then
+			Log("FetchWeather: No location available - skipping fetch.")
+			Return
+		End If
+		Dim lat As Double = Main.Location.LastLocation.Latitude
+		Dim lon As Double = Main.Location.LastLocation.Longitude
+#Else If B4i
+		' B4i path: add appropriate checks
+        If Main.Location.LocationManager.LastLocation = Null Then
+            Log("FetchWeather: No location (B4i) - skipping")
+            Return
+        End If
+        Dim lat As Double = Main.Location.LocationManager.LastLocation.Latitude
+        Dim lon As Double = Main.Location.LocationManager.LastLocation.Longitude
+#Else If B4J
+		' B4J fallback - user implemented IP lookup should set needed values.
+        If Main.Location.LastLocation = Null Then
+            Log("FetchWeather: No location (B4J) - skipping")
+            Return
+        End If
+        Dim lat As Double = Main.Location.LastLocation.Latitude
+        Dim lon As Double = Main.Location.LastLocation.Longitude
+#End If
+
+		Dim url As String = $"http://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=${Weather_APIKey}"$
+		Dim Job As HttpJob
+		Job.Initialize("", Me)
+		Job.Download(url)
+		Log("FetchWeather -> " & url)
+
+		Wait For (Job) JobDone(Job As HttpJob)
+
+		If Job.Success Then
+#If B4A
+			If File.Exists(File.DirInternal, "WeatherForecast.txt") Then File.Delete(File.DirInternal, "WeatherForecast.txt")
+			File.WriteString(File.DirInternal, "WeatherForecast.txt", Job.GetString)
+#Else If B4i or B4J
+			If File.Exists(File.DirTemp, "WeatherForecast.txt") Then File.Delete(File.DirTemp, "WeatherForecast.txt")
+			File.WriteString(File.DirTemp, "WeatherForecast.txt", Job.GetString)
+#End If
+			ParseWeather
+
+			' Update UI safely (guard Nulls)
+			Try
+				If LblTemperature <> Null Then LblTemperature.Text = $"${NumberFormat(Temperature - 273.15, 1, 0)}°C with ${WeatherCondition}"$
+				If LblWindspeed <> Null Then LblWindspeed.Text = $"Wind speed ${NumberFormat(Speed / 1.609, 1, 0)} MPH at ${NumberFormat(Degrees, 0, 0)}°"$
+				If LblSunrise <> Null Then LblSunrise.Text = "Sun rises at " & Sunrise
+				If LblSunset <> Null Then LblSunset.Text = "Sun sets at " & Sunset
+				If LblCity <> Null Then LblCity.Text = $"${Area} area"$
+				If B4XImgArrow <> Null Then B4XImgArrow.mBase.SetRotationAnimated(500, Degrees)
+			Catch
+				Log("FetchWeather -> UI update error: " & LastException)
+			End Try
+
+#If B4A
+			Notify.SetInfo($"Weather Update: ${Area}"$, $"${NumberFormat(Temperature - 273.15, 1, 0)}°C, ${WeatherCondition}"$, Main)
+			Notify.Notify(1)
+#End If
+		Else
+			Log($"FetchWeather Error: ${Job.ErrorMessage}"$)
+		End If
+		Job.Release
+	Catch
+		Log("FetchWeather exception: " & LastException)
+	End Try
+End Sub
+
+Sub ParseWeather
+	Try
+		Dim Parser As JSONParser
+#If B4A
+		Parser.Initialize(File.ReadString(File.DirInternal, "WeatherForecast.txt"))
+#Else If B4i or B4J
+        Parser.Initialize(File.ReadString(File.DirTemp, "WeatherForecast.txt"))
+#End If
+
+		Dim JSONRoot As Map = Parser.NextObject
+		If JSONRoot = Null Then
+			Log("ParseWeather: JSONRoot is Null")
+			Return
+		End If
+
+		Dim weather As List = JSONRoot.Get("weather")
+		If weather <> Null Then
+			For Each colweather As Map In weather
+				WeatherIcon = colweather.Get("icon")
+				Try
+					If B4XImgWeather <> Null And WeatherIcon <> Null Then B4XImgWeather.Bitmap = xui.LoadBitmap(File.DirAssets, $"${WeatherIcon}.png"$)
+				Catch
+				End Try
+				WeatherCondition = colweather.Get("description")
+				Exit
+			Next
+		End If
+
+		Dim MainM As Map = JSONRoot.Get("main")
+		If MainM <> Null Then Temperature = MainM.Get("temp")
+
+		Dim sys As Map = JSONRoot.Get("sys")
+		If sys <> Null Then
+			Sunrise = UnixTimeToTicks(sys.Get("sunrise"))
+			Sunset = UnixTimeToTicks(sys.Get("sunset"))
+		End If
+
+		Dim wind As Map = JSONRoot.Get("wind")
+		If wind <> Null Then
+			If wind.ContainsKey("deg") Then Degrees = wind.Get("deg")
+			If wind.ContainsKey("speed") Then Speed = wind.Get("speed")
+		End If
+
+		If JSONRoot.ContainsKey("name") Then Area = JSONRoot.Get("name")
+
+		ToastMsg.Show($"Weather updated for ${Area}"$)
+	Catch
+		Log("ParseWeather error: " & LastException)
+	End Try
+End Sub
+
+Sub UnixTimeToTicks(UnixTime As Long) As String
+	Try
+		If UnixTime = 0 Then Return ""
+		Dim TargetTime As Long = UnixTime * DateTime.TicksPerSecond
+		DateTime.TimeFormat = "HH:mm"
+		DateTime.SetTimeZone(DateTime.TimeZoneOffset)
+		Return DateTime.Time(TargetTime)
+	Catch
+		Return ""
+	End Try
+End Sub
+
+Sub SafeParseDouble(value As String, defaultValue As Double) As Double
+	Try
+		' Remove extra points (keep only the first one)
+		Dim parts() As String = Regex.Split("\.", value)
+		If parts.Length > 1 Then
+			value = parts(0) & "." & parts(1)
+		End If
+		Return value
+	Catch
+		Return defaultValue
+	End Try
+End Sub
+
+
+Private Sub btnBack_Click
+	B4XPages.ShowPage("home")
+End Sub I've provided files under the /tmp/file_attachments directory for context, please list and explore them to inform your plan. You may copy these files into the git directory (under /app) if needed.
